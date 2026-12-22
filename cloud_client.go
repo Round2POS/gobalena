@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -54,7 +55,7 @@ type CloudClient interface {
 	DeleteDeviceServiceEnvVar(ctx context.Context, balenaDeviceID, envVarID int) error
 
 	SetDeviceName(ctx context.Context, balenaDeviceUUID, name string) error
-	DownloadOS(ctx context.Context, writer io.Writer, fleet string, deviceType DeviceType, version string, headerSetter HeaderSetter) (string, error)
+	DownloadOS(ctx context.Context, writer io.Writer, fleet string, deviceType DeviceType, version string, keyExpiry time.Time, headerSetter HeaderSetter) (string, error)
 	MoveDeviceToFleet(ctx context.Context, balenaDeviceUUID, fleetName string) error
 	EnablePublicDeviceURL(ctx context.Context, balenaDeviceUUID string) error
 	HostLogin(token string) error
@@ -689,25 +690,58 @@ type HeaderSetter interface {
 	SetHeader(key, value string)
 }
 
+// maxErrorBodyBytes caps how much of a failed download's response reaches the error message.
+// resty's own SetResponseBodyLimit is not enforced when DoNotParseResponse is set, so bound it here.
+const maxErrorBodyBytes = 4096
+
+// errorBodyTruncated marks a message whose body was cut, so a partial body never reads as a whole one.
+const errorBodyTruncated = " (truncated)"
+
+// readErrorBody reads a failed response's body for an error message, and reports whether it was cut.
+//
+// It reads one byte past the cap and returns at most the cap. That extra byte is the only way to
+// tell a body that fits from one that was cut, and it never reaches the caller.
+func readErrorBody(r io.Reader) ([]byte, bool, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+
+	if len(body) > maxErrorBodyBytes {
+		return body[:maxErrorBodyBytes], true, nil
+	}
+
+	return body, false, nil
+}
+
+// DownloadOS streams a fleet's OS image to writer and returns its filename.
+//
+// The image carries a new balena key that can register devices to the fleet.
+// That key stops working at 00:00 UTC on keyExpiry's UTC date, or never if keyExpiry is zero.
 func (b *cloudClient) DownloadOS(
 	ctx context.Context, writer io.Writer, fleet string,
-	deviceType DeviceType, version string, headerSetter HeaderSetter,
+	deviceType DeviceType, version string, keyExpiry time.Time, headerSetter HeaderSetter,
 ) (string, error) {
 	flt, err := b.GetFleet(ctx, fleet)
 	if err != nil {
 		return "", err
 	}
 
+	queryParams := map[string]string{
+		"deviceType":      string(deviceType),
+		"appId":           fmt.Sprintf("%d", flt.ID),
+		"fileType":        ".zip",
+		"version":         version,
+		"network":         "ethernet",
+		"developmentMode": "false",
+	}
+	if !keyExpiry.IsZero() {
+		queryParams["provisioningKeyExpiryDate"] = keyExpiry.UTC().Format(time.DateOnly)
+	}
+
 	response, err := b.httpClient.R().
 		SetContext(ctx).
-		SetQueryParams(map[string]string{
-			"deviceType":      string(deviceType),
-			"appId":           fmt.Sprintf("%d", flt.ID),
-			"fileType":        ".zip",
-			"version":         version,
-			"network":         "ethernet",
-			"developmentMode": "false",
-		}).
+		SetQueryParams(queryParams).
 		SetDoNotParseResponse(true).
 		Get("/download")
 	if err != nil {
@@ -716,7 +750,23 @@ func (b *cloudClient) DownloadOS(
 	defer response.RawResponse.Body.Close()
 
 	if response.IsError() {
-		return "", fmt.Errorf("error downloading os: %s", response.Body())
+		// SetDoNotParseResponse leaves response.Body() empty, so read the raw body instead.
+		body, cut, readErr := readErrorBody(response.RawResponse.Body)
+		if readErr != nil {
+			return "", fmt.Errorf(
+				"error downloading os: status code(%d), reading response body: %w",
+				response.StatusCode(), readErr,
+			)
+		}
+
+		var truncated string
+		if cut {
+			truncated = errorBodyTruncated
+		}
+
+		return "", fmt.Errorf(
+			"error downloading os: status code(%d) %s%s", response.StatusCode(), body, truncated,
+		)
 	}
 
 	var filename string
