@@ -724,7 +724,7 @@ func readErrorBody(r io.Reader) ([]byte, bool, error) {
 // DownloadOS streams a fleet's OS image to writer and returns its filename.
 //
 // The image carries a new balena key that can register devices to the fleet.
-// That key stops working at 00:00 UTC on keyExpiry's date, or never if keyExpiry is zero.
+// That key stops working at 00:00 UTC on keyExpiry's UTC date, or never if keyExpiry is zero.
 func (b *cloudClient) DownloadOS(
 	ctx context.Context, writer io.Writer, fleet string,
 	deviceType DeviceType, version string, keyExpiry time.Time, headerSetter HeaderSetter,

@@ -193,7 +193,8 @@ func TestDownloadOSStreamsSuccessfulResponse(t *testing.T) {
 
 // TestDownloadOSSendsTheKeyExpiry pins the date balena is asked to put on the image's key.
 func TestDownloadOSSendsTheKeyExpiry(t *testing.T) {
-	newYork := time.FixedZone("EST", -5*60*60)
+	zoneEST := time.FixedZone("EST", -5*60*60)
+	zoneCET := time.FixedZone("CET", 1*60*60)
 
 	tests := []struct {
 		name      string
@@ -206,9 +207,14 @@ func TestDownloadOSSendsTheKeyExpiry(t *testing.T) {
 			want:      []string{"2027-03-31"},
 		},
 		{
-			name:      "a time in another zone is sent as its UTC date",
-			keyExpiry: time.Date(2027, time.March, 30, 20, 0, 0, 0, newYork),
+			name:      "a time west of UTC rolls forward to its UTC date",
+			keyExpiry: time.Date(2027, time.March, 30, 20, 0, 0, 0, zoneEST),
 			want:      []string{"2027-03-31"},
+		},
+		{
+			name:      "local midnight east of UTC sends the previous day",
+			keyExpiry: time.Date(2027, time.March, 31, 0, 0, 0, 0, zoneCET),
+			want:      []string{"2027-03-30"},
 		},
 		{
 			name:      "a zero time sends no parameter",
