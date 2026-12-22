@@ -8,10 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 const testDeviceUUID = "2305778e615ed9ac3652699962bf3cf9"
@@ -116,7 +119,7 @@ func TestDownloadOSErrorNamesStatusAndBody(t *testing.T) {
 			})
 
 			_, err := NewCloudClient("test-key", server.URL).DownloadOS(
-				context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", nil,
+				context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", time.Time{}, nil,
 			)
 			if err == nil {
 				t.Fatal("expected an error from a failed download, got nil")
@@ -144,7 +147,7 @@ func TestDownloadOSErrorsDifferByStatus(t *testing.T) {
 		})
 
 		_, err := NewCloudClient("test-key", server.URL).DownloadOS(
-			context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", nil,
+			context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", time.Time{}, nil,
 		)
 		if err == nil {
 			t.Fatalf("expected an error for status %d, got nil", status)
@@ -173,7 +176,7 @@ func TestDownloadOSStreamsSuccessfulResponse(t *testing.T) {
 
 	var downloaded bytes.Buffer
 	filename, err := NewCloudClient("test-key", server.URL).DownloadOS(
-		context.Background(), &downloaded, "activation", DeviceTypeAMD64, "6.12.2", nil,
+		context.Background(), &downloaded, "activation", DeviceTypeAMD64, "6.12.2", time.Time{}, nil,
 	)
 	if err != nil {
 		t.Fatalf("DownloadOS returned an unexpected error: %v", err)
@@ -185,6 +188,63 @@ func TestDownloadOSStreamsSuccessfulResponse(t *testing.T) {
 
 	if filename != "activation.zip" {
 		t.Errorf(`expected filename "activation.zip", got: %q`, filename)
+	}
+}
+
+// TestDownloadOSSendsTheKeyExpiry pins the date balena is asked to put on the image's key.
+func TestDownloadOSSendsTheKeyExpiry(t *testing.T) {
+	zoneEST := time.FixedZone("EST", -5*60*60)
+	zoneCET := time.FixedZone("CET", 1*60*60)
+
+	tests := []struct {
+		name      string
+		keyExpiry time.Time
+		want      []string
+	}{
+		{
+			name:      "a date is sent as year, month and day",
+			keyExpiry: time.Date(2027, time.March, 31, 0, 0, 0, 0, time.UTC),
+			want:      []string{"2027-03-31"},
+		},
+		{
+			name:      "a time west of UTC rolls forward to its UTC date",
+			keyExpiry: time.Date(2027, time.March, 30, 20, 0, 0, 0, zoneEST),
+			want:      []string{"2027-03-31"},
+		},
+		{
+			name:      "local midnight east of UTC sends the previous day",
+			keyExpiry: time.Date(2027, time.March, 31, 0, 0, 0, 0, zoneCET),
+			want:      []string{"2027-03-30"},
+		},
+		{
+			name:      "a zero time sends no parameter",
+			keyExpiry: time.Time{},
+			want:      nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var query url.Values
+			server := newDownloadOSServer(t, func(_ http.ResponseWriter, r *http.Request) {
+				query = r.URL.Query()
+			})
+
+			_, err := NewCloudClient("test-key", server.URL).DownloadOS(
+				context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", tt.keyExpiry, nil,
+			)
+			if err != nil {
+				t.Fatalf("DownloadOS returned an unexpected error: %v", err)
+			}
+
+			if got := query["provisioningKeyExpiryDate"]; !slices.Equal(got, tt.want) {
+				t.Errorf("expected provisioningKeyExpiryDate %q, got %q", tt.want, got)
+			}
+
+			if got := query.Get("version"); got != "6.12.2" {
+				t.Errorf(`expected version "6.12.2" to still be sent, got %q`, got)
+			}
+		})
 	}
 }
 
@@ -204,7 +264,7 @@ func TestDownloadOSCapsAndMarksAnOversizeErrorBody(t *testing.T) {
 	})
 
 	_, err := NewCloudClient("test-key", server.URL).DownloadOS(
-		context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", nil,
+		context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", time.Time{}, nil,
 	)
 	if err == nil {
 		t.Fatal("expected an error from a failed download, got nil")
@@ -234,7 +294,7 @@ func TestDownloadOSDoesNotMarkAWholeErrorBody(t *testing.T) {
 	})
 
 	_, err := NewCloudClient("test-key", server.URL).DownloadOS(
-		context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", nil,
+		context.Background(), io.Discard, "activation", DeviceTypeAMD64, "6.12.2", time.Time{}, nil,
 	)
 	if err == nil {
 		t.Fatal("expected an error from a failed download, got nil")
