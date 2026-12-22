@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -54,7 +55,7 @@ type CloudClient interface {
 	DeleteDeviceServiceEnvVar(ctx context.Context, balenaDeviceID, envVarID int) error
 
 	SetDeviceName(ctx context.Context, balenaDeviceUUID, name string) error
-	DownloadOS(ctx context.Context, writer io.Writer, fleet string, deviceType DeviceType, version string, headerSetter HeaderSetter) (string, error)
+	DownloadOS(ctx context.Context, writer io.Writer, fleet string, deviceType DeviceType, version string, keyExpiry time.Time, headerSetter HeaderSetter) (string, error)
 	MoveDeviceToFleet(ctx context.Context, balenaDeviceUUID, fleetName string) error
 	EnablePublicDeviceURL(ctx context.Context, balenaDeviceUUID string) error
 	HostLogin(token string) error
@@ -720,25 +721,34 @@ func readErrorBody(r io.Reader) ([]byte, bool, error) {
 	return body, false, nil
 }
 
+// DownloadOS streams a fleet's OS image to writer and returns its filename.
+//
+// The image carries a new balena key that can register devices to the fleet.
+// That key stops working at 00:00 UTC on keyExpiry's date, or never if keyExpiry is zero.
 func (b *cloudClient) DownloadOS(
 	ctx context.Context, writer io.Writer, fleet string,
-	deviceType DeviceType, version string, headerSetter HeaderSetter,
+	deviceType DeviceType, version string, keyExpiry time.Time, headerSetter HeaderSetter,
 ) (string, error) {
 	flt, err := b.GetFleet(ctx, fleet)
 	if err != nil {
 		return "", err
 	}
 
+	queryParams := map[string]string{
+		"deviceType":      string(deviceType),
+		"appId":           fmt.Sprintf("%d", flt.ID),
+		"fileType":        ".zip",
+		"version":         version,
+		"network":         "ethernet",
+		"developmentMode": "false",
+	}
+	if !keyExpiry.IsZero() {
+		queryParams["provisioningKeyExpiryDate"] = keyExpiry.UTC().Format(time.DateOnly)
+	}
+
 	response, err := b.httpClient.R().
 		SetContext(ctx).
-		SetQueryParams(map[string]string{
-			"deviceType":      string(deviceType),
-			"appId":           fmt.Sprintf("%d", flt.ID),
-			"fileType":        ".zip",
-			"version":         version,
-			"network":         "ethernet",
-			"developmentMode": "false",
-		}).
+		SetQueryParams(queryParams).
 		SetDoNotParseResponse(true).
 		Get("/download")
 	if err != nil {
